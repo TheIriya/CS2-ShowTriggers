@@ -10,6 +10,12 @@ TestResults/
 *.dll
 *.pdb
 *.exe
+__pycache__/
+*.pyc
+
+# Extracted plugin runtime and per-map data
+clip-extractor/
+clip-cache/
 
 # Local editors, environment and diagnostics
 .vs/

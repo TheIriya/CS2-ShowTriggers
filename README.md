@@ -27,6 +27,7 @@ TheIriya 编写的 CounterStrikeSharp 插件，直接读取服务器中触发器
 - `css_showtriggers_type <类别> <on|off|toggle>` 单独控制下表中的某一类。`break` 是 `breakable` 的别名，例如 `!showtriggers_type break off`。总开关关闭时，单独开启一个类别会立即启动显示并只选中该类别。
 - `css_showtriggers_test` 在执行者面前创建 10 秒洋红色测试线，用来检查客户端 beam 渲染。
 - `css_showtriggers_near [半径]` 列出附近最多 10 个实体的编号、类别、距离、外框尺寸和边数。默认半径为 800。
+- `css_showtriggers_clip_extract [WorkshopID]` 后台重新解析当前地图的 VPK。执行者会收到彩色的进度、耗时和结果提示。用 `css_showtriggers status` 可随时查看当前阶段和绘制数量。
 
 ## 颜色
 
@@ -52,16 +53,30 @@ TheIriya 编写的 CounterStrikeSharp 插件，直接读取服务器中触发器
 
 包围盒来自运行时的 `Collision.Mins` 和 `Collision.Maxs`。斜面、弧形和多个分离区域共用一个实体时，外框可能包含实际触发范围以外的空间。读取不到有效范围的实体会跳过，范围恢复后自动补画。
 
-`clip` 显示有有效碰撞边界的 `func_clip*` 和 `trigger_*clip*` 实体。烘焙到世界碰撞中的静态 Player Clip 没有独立实体，无法逐块显示。
+`clip` 显示有有效碰撞边界的 `func_clip*` 和 `trigger_*clip*` 实体。安装静态 Clip 提取器后，同一个开关也显示地图世界碰撞中的 Clip。
+
+## 服务器端静态 Clip
+
+按服务器系统选择 `CS2-ShowTriggers-Clip-linux-x64.zip` 或 `CS2-ShowTriggers-Clip-win-x64.zip`，解压到 `game/csgo/addons/counterstrikesharp/plugins/`。提取器放在插件目录下的 `clip-extractor/`，安装包包含它所需的 .NET 运行时。Linux 上若解压工具清除了执行权限，给 `clip-extractor/CS2-ShowTriggers-ClipExtractor` 加上执行权限。
+
+换图时后台定位服务器已有的 VPK 并自动提取。每张地图的 JSON 保存在插件目录的 `clip-cache/`，地图包和提取器版本相同就复用缓存。提取器支持直接地图 VPK 和含内层地图 VPK 的 Workshop 分包。特殊部署可设置服务器进程的 `CS2_SHOWTRIGGERS_MAP_VPK` 环境变量，例如 `/srv/maps/{map}.vpk`。常规部署一次安装即可覆盖后续换图。
+
+管理员用 `!showtriggers_type clip on` 绘制，或用 `!showtriggers all on` 随其他默认类别一起开启。当前地图的静态数据尚未就绪时，开启命令会读取缓存或启动 VPK 提取，并向执行者返回进度。可再次执行开启命令重试，也可用 `!showtriggers_clip_extract` 跳过缓存强制刷新。换图后显示开关默认关闭。
+
+地图名重复时，插件会优先核对地图路径中的 Workshop ID 或服务器报告的挂载项目。若仍无法唯一确定，状态会列出候选 ID。管理员可执行 `!showtriggers_clip_extract <WorkshopID>` 选择当前地图的版本，提取成功后本次地图内会复用这个选择。
+
+提取器使用 Source 2 Viewer 的 ValveResourceFormat 解析库读取世界碰撞网格和凸体。JSON 按编译后的碰撞标记保存线段类型，例如 `playerclip`、`npcclip`、`csgo_grenadeclip` 和 `navclip`。编译结果未保留 Clip 标记的碰撞无法按原始材质归类。
+
+开启 `clip` 后，全图静态 Clip 按批绘制并保留到关闭或换图。省帧模式只简化实体外框。全图 Beam 会占用网络实体槽位，大图可能降低 FPS。插件会为游戏实体保留 256 个槽位。如果全图线段放不下，`!showtriggers status` 会显示绘制停止的原因。
 
 ## 构建和安装
 
-从 [Releases](https://github.com/TheIriya/CS2-ShowTriggers/releases) 或 [Actions](https://github.com/TheIriya/CS2-ShowTriggers/actions/workflows/build.yml) 下载 `CS2-ShowTriggers.zip`，解压到服务器的 `game/csgo/addons/counterstrikesharp/plugins/`，然后重新加载插件或重启服务器。安装后的文件路径为 `plugins/CS2-ShowTriggers/CS2-ShowTriggers.dll`。
+从 [Releases](https://github.com/TheIriya/CS2-ShowTriggers/releases) 或 [Actions](https://github.com/TheIriya/CS2-ShowTriggers/actions/workflows/build.yml) 下载所需安装包，解压到服务器的 `game/csgo/addons/counterstrikesharp/plugins/`，然后重新加载插件或重启服务器。`CS2-ShowTriggers.zip` 是单 DLL 版。安装后的插件文件为 `plugins/CS2-ShowTriggers/CS2-ShowTriggers.dll`。
 
 本地构建使用 .NET 8 和 CounterStrikeSharp.API 1.0.368。在仓库根目录执行 `dotnet build -c Release`，生成的插件位于 `bin/Release/net8.0/CS2-ShowTriggers.dll`。项目只编译 `src/` 下的 C# 源码。构建目录 `bin/`、`obj/` 和打包目录 `artifacts/` 由 Git 忽略。
 
 ## 自动构建与发布
 
-每次推送、提交拉取请求或手动运行工作流时，GitHub Actions 都会构建并检查 ZIP。压缩包只包含插件目录和 DLL。
+每次推送、提交拉取请求或手动运行工作流时，GitHub Actions 都会构建并检查安装包。辅助提取器项目位于 `tools/ClipExtractor/`，使用 .NET 10 和 ValveResourceFormat。
 
-发布新版本时，同步更新项目文件中的 `Version` 和插件中的 `ModuleVersion`，提交后推送对应的 `v` 前缀标签，例如 `v1.4.0`。工作流会核对标签与项目版本，匹配后将安装包上传至 GitHub Releases。重复运行会保留已发布的同名安装包。
+发布新版本时，同步更新项目文件中的 `Version` 和插件中的 `ModuleVersion`，提交后推送对应的 `v` 前缀标签，例如 `v1.5.4`。工作流会核对标签与项目版本，匹配后将安装包上传至 GitHub Releases。重复运行会保留已发布的同名安装包。

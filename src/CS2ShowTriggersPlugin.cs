@@ -11,7 +11,7 @@ using CounterStrikeSharp.API.Modules.Utils;
 
 namespace CS2ShowTriggers;
 
-public sealed class CS2ShowTriggersPlugin : BasePlugin
+public sealed partial class CS2ShowTriggersPlugin : BasePlugin
 {
     private const string AdminPermission = "@css/generic";
     private const float TestBeamWidth = 3.0f;
@@ -55,7 +55,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
     private float OutlineWidth => 1f + (_brightness - 1f) * 0.25f;
 
     public override string ModuleName => "CS2-ShowTriggers";
-    public override string ModuleVersion => "1.4.0";
+    public override string ModuleVersion => "1.5.4";
     public override string ModuleAuthor => "TheIriya";
     public override string ModuleDescription => "Draws runtime bounds of triggers, clips, buttons and breakables.";
 
@@ -65,27 +65,40 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
         AddCommand("css_showtriggers_type", "Enable or disable a trigger outline category", OnCategoryCommand);
         AddCommand("css_showtriggers_test", "Draw a short test beam in front of you", OnTestBeamCommand);
         AddCommand("css_showtriggers_near", "Report nearby trigger bounds", OnNearbyCommand);
+        AddCommand("css_showtriggers_clip_extract", "Rebuild static Clip data from the current map VPK", OnClipExtractCommand);
         RegisterListener<Listeners.OnMapStart>(OnMapStart);
         RegisterListener<Listeners.OnMapEnd>(OnMapEnd);
         RegisterListener<Listeners.OnTick>(UpdateDisabledStates);
         RegisterListener<Listeners.OnEntitySpawned>(OnEntitySpawned);
+        RegisterEventHandler<EventServerSpawn>(OnClipServerSpawn);
         RegisterEventHandler<EventRoundStart>((@event, info) =>
         {
-            if (_enabled) RebuildVisuals();
+            if (_enabled) RebuildVisuals(repairStaticClips: true);
             return HookResult.Continue;
         });
+        if (hotReload) StartClipExtraction(force: false);
     }
 
-    private void OnMapStart(string _)
+    private void OnMapStart(string mapName)
     {
-        OnMapEnd();
+        ResetMapVisuals();
+        _clipMapName = mapName;
         _hideDisabled = false;
         SetCategories(DefaultCategories);
+        StartClipExtraction(force: false);
     }
 
     private void OnMapEnd()
     {
+        _clipMapName = null;
+        _mountedWorkshopMap = null;
+        ResetMapVisuals();
+    }
+
+    private void ResetMapVisuals()
+    {
         _enabled = false;
+        ResetStaticClips();
         StopMovementTimer();
         StopWorkTimer();
         foreach (var volume in _trackedVolumes) ReleaseBeams(volume);
@@ -131,6 +144,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
             {
                 Reply(caller, command, GetStatus());
                 Reply(caller, command, GetCategoryStatus());
+                Reply(caller, command, StaticClipStatus(), _staticClipDrawFailure is null ? _clipStatusTone : ChatTone.Warning);
                 return;
             }
 
@@ -139,7 +153,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
                 var mode = command.ArgCount == 3 ? command.GetArg(2).ToLowerInvariant() : "";
                 if (mode is not ("gray" or "grey" or "hide"))
                 {
-                    Reply(caller, command, "用法：css_showtriggers disabled <gray|hide>");
+                    Reply(caller, command, "用法：css_showtriggers disabled <gray|hide>", ChatTone.Warning);
                     return;
                 }
 
@@ -156,7 +170,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
                     }
                     StartPendingWork();
                 }
-                Reply(caller, command, hide ? "禁用实体已设为隐藏。" : "禁用实体已设为灰色显示。");
+                Reply(caller, command, hide ? "禁用实体已设为隐藏。" : "禁用实体已设为灰色显示。", ChatTone.Success);
                 return;
             }
 
@@ -166,7 +180,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
                     !float.TryParse(command.GetArg(2), NumberStyles.Float, CultureInfo.InvariantCulture, out var brightness)
                     || !float.IsFinite(brightness) || brightness is < 1 or > 8)
                 {
-                    Reply(caller, command, "用法：css_showtriggers brightness <1-8>，默认 3。");
+                    Reply(caller, command, "用法：css_showtriggers brightness <1-8>，默认 3。", ChatTone.Warning);
                     return;
                 }
 
@@ -175,7 +189,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
                     _brightness = brightness;
                     UpdateBrightness();
                 }
-                Reply(caller, command, $"Beam 亮度倍率 {_brightness:0.##}，线宽 {OutlineWidth:0.##}。");
+                Reply(caller, command, $"Beam 亮度倍率 {_brightness:0.##}，线宽 {OutlineWidth:0.##}。", ChatTone.Success);
                 return;
             }
 
@@ -184,7 +198,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
                 var mode = command.ArgCount >= 3 ? command.GetArg(2).ToLowerInvariant() : "toggle";
                 if (!TryApplyAction(mode, _lite, out var lite))
                 {
-                    Reply(caller, command, "用法：css_showtriggers lite [on|off|toggle]");
+                    Reply(caller, command, "用法：css_showtriggers lite [on|off|toggle]", ChatTone.Warning);
                     return;
                 }
 
@@ -195,7 +209,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
                 }
                 Reply(caller, command, _lite
                     ? "省帧模式已开启，每个实体只画最大面的 4 条边。"
-                    : "省帧模式已关闭，每个实体画完整外框的 12 条边。");
+                    : "省帧模式已关闭，每个实体画完整外框的 12 条边。", ChatTone.Success);
                 return;
             }
 
@@ -207,7 +221,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
 
                 if (!TryApplyAction(allAction, _enabled, out var allEnabled))
                 {
-                    Reply(caller, command, "用法：css_showtriggers all [on|off|toggle]");
+                    Reply(caller, command, "用法：css_showtriggers all [on|off|toggle]", ChatTone.Warning);
                     return;
                 }
 
@@ -219,6 +233,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
                         ? $"默认类别（{DefaultCategoryNames}）已经开启。"
                         : "所有触发器已经关闭。";
                     Reply(caller, command, unchangedMessage);
+                    if (allEnabled) EnsureStaticClipDisplay(caller, command);
                     return;
                 }
 
@@ -229,19 +244,21 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
                 var allMessage = allEnabled
                     ? $"默认类别（{DefaultCategoryNames}）显示已开启"
                     : "所有触发器显示已关闭";
-                Reply(caller, command, $"{allMessage}。{GetDrawingSummary(allCategoryVolumeCount)}");
+                Reply(caller, command, $"{allMessage}。{GetDrawingSummary(allCategoryVolumeCount)}", ChatTone.Success);
+                if (allEnabled) EnsureStaticClipDisplay(caller, command);
                 return;
             }
 
             if (!TryApplyAction(action, _enabled, out var enabled))
             {
-                Reply(caller, command, "用法：css_showtriggers [on|off|toggle|status|all|lite|disabled gray/hide|brightness 1-8]");
+                Reply(caller, command, "用法：css_showtriggers [on|off|toggle|status|all|lite|disabled gray/hide|brightness 1-8]", ChatTone.Warning);
                 return;
             }
 
             if (_enabled == enabled && (!enabled || _categories.Values.Any(category => category.Enabled)))
             {
                 Reply(caller, command, $"总开关已经是{(enabled ? "开启" : "关闭")}状态。");
+                if (enabled && _categories["clip"].Enabled) EnsureStaticClipDisplay(caller, command);
                 return;
             }
 
@@ -253,7 +270,8 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
             SetCategories(DefaultCategories);
         }
         var volumeCount = RebuildVisuals();
-        Reply(caller, command, $"总开关已{(_enabled ? "开启" : "关闭")}。{GetDrawingSummary(volumeCount)}");
+        Reply(caller, command, $"总开关已{(_enabled ? "开启" : "关闭")}。{GetDrawingSummary(volumeCount)}", ChatTone.Success);
+        if (_enabled && _categories["clip"].Enabled) EnsureStaticClipDisplay(caller, command);
     }
 
     private void OnCategoryCommand(CCSPlayerController? caller, CommandInfo command)
@@ -265,7 +283,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
 
         if (command.ArgCount < 3)
         {
-            Reply(caller, command, $"用法：css_showtriggers_type <{string.Join('|', _categories.Keys)}> <on|off|toggle>");
+            Reply(caller, command, $"用法：css_showtriggers_type <{string.Join('|', _categories.Keys)}> <on|off|toggle>", ChatTone.Warning);
             return;
         }
 
@@ -274,13 +292,13 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
         var action = command.GetArg(2).ToLowerInvariant();
         if (!_categories.TryGetValue(categoryName, out var category))
         {
-            Reply(caller, command, $"未知类别。可用类别：{string.Join('、', _categories.Keys)}。");
+            Reply(caller, command, $"未知类别。可用类别：{string.Join('、', _categories.Keys)}。", ChatTone.Warning);
             return;
         }
 
         if (!TryApplyAction(action, _enabled && category.Enabled, out var enabled))
         {
-            Reply(caller, command, "类别开关只能使用 on、off 或 toggle。");
+            Reply(caller, command, "类别开关只能使用 on、off 或 toggle。", ChatTone.Warning);
             return;
         }
 
@@ -292,12 +310,14 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
         else if (category.Enabled == enabled)
         {
             Reply(caller, command, $"{categoryName} 类别已经是{(enabled ? "开启" : "关闭")}状态。");
+            if (enabled && categoryName == "clip") EnsureStaticClipDisplay(caller, command);
             return;
         }
 
         category.Enabled = enabled;
         var volumeCount = RebuildVisuals();
-        Reply(caller, command, $"{categoryName} 类别已{(enabled ? "开启" : "关闭")}。{GetDrawingSummary(volumeCount)}");
+        Reply(caller, command, $"{CategoryChatColor(categoryName)}{categoryName}{ChatColors.Lime} 类别已{(enabled ? "开启" : "关闭")}。{GetDrawingSummary(volumeCount)}", ChatTone.Success);
+        if (enabled && categoryName == "clip") EnsureStaticClipDisplay(caller, command);
     }
 
     private void OnTestBeamCommand(CCSPlayerController? caller, CommandInfo command)
@@ -310,7 +330,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
         var pawn = caller?.PlayerPawn.Value;
         if (pawn is null || !pawn.IsValid || pawn.AbsOrigin is null)
         {
-            Reply(caller, command, "需要在游戏中执行测试命令。");
+            Reply(caller, command, "需要在游戏中执行测试命令。", ChatTone.Warning);
             return;
         }
 
@@ -332,7 +352,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
         var beam = CreateBeam(new CollisionEdge(start, end), Color.Magenta, TestBeamWidth);
         if (beam is null)
         {
-            Reply(caller, command, "测试 beam 实体创建失败。");
+            Reply(caller, command, "测试 beam 实体创建失败。", ChatTone.Error);
             return;
         }
 
@@ -346,7 +366,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
 
             _testBeams.Remove(beam);
         }, TimerFlags.STOP_ON_MAPCHANGE);
-        Reply(caller, command, "已在你面前创建 10 秒洋红色测试 beam。");
+        Reply(caller, command, "已在你面前创建 10 秒洋红色测试 beam。", ChatTone.Success);
     }
 
     private void OnNearbyCommand(CCSPlayerController? caller, CommandInfo command)
@@ -356,7 +376,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
         var pawnOrigin = caller?.PlayerPawn.Value?.AbsOrigin;
         if (pawnOrigin is null)
         {
-            Reply(caller, command, "需要在游戏中执行此诊断命令。");
+            Reply(caller, command, "需要在游戏中执行此诊断命令。", ChatTone.Warning);
             return;
         }
 
@@ -365,7 +385,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
             (!float.TryParse(command.GetArg(1), CultureInfo.InvariantCulture, out radius)
              || !float.IsFinite(radius) || radius <= 0))
         {
-            Reply(caller, command, "用法：css_showtriggers_near [半径]。");
+            Reply(caller, command, "用法：css_showtriggers_near [半径]。", ChatTone.Warning);
             return;
         }
 
@@ -406,7 +426,8 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
             var state = IsDisabled(volume.Entity) ? (_hideDisabled ? "，已禁用（隐藏）" : "，已禁用（灰色）") : "";
 
             Reply(caller, command,
-                $"{volume.Entity.DesignerName} [{volume.Category.Name}] #{volume.Entity.Index} "
+                $"{CategoryChatColor(volume.Category.Name)}{volume.Entity.DesignerName} [{volume.Category.Name}]"
+                + $"{ChatColors.LightBlue} #{volume.Entity.Index} "
                 + $"距离={volume.Distance:0}，{boundsText}{state}{categoryText}。");
         }
 
@@ -434,26 +455,53 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
 
     private static bool HasAdminAccess(CCSPlayerController? caller, CommandInfo command)
     {
-        if (caller is { IsValid: true, IsBot: false, IsHLTV: false }
-            && AdminManager.PlayerHasPermissions(caller, AdminPermission))
-        {
-            return true;
-        }
+        if (IsAdmin(caller)) return true;
 
-        command.ReplyToCommand("仅限游戏内持有 @css/generic 权限的管理员执行此命令。");
+        Reply(caller, command, "仅限游戏内持有 @css/generic 权限的管理员执行此命令。", ChatTone.Error);
         return false;
     }
 
-    private static void Reply(CCSPlayerController? caller, CommandInfo command, string message)
+    private static bool IsAdmin(CCSPlayerController? caller) =>
+        caller is { IsValid: true, IsBot: false, IsHLTV: false }
+        && AdminManager.PlayerHasPermissions(caller, AdminPermission);
+
+    private static void Reply(CCSPlayerController? caller, CommandInfo command, string message, ChatTone tone = ChatTone.Info)
     {
-        if (caller is null)
+        if (caller is not { IsValid: true })
         {
             command.ReplyToCommand(message);
             return;
         }
 
-        caller.PrintToChat($"{ChatColors.Green}[ShowTriggers] {ChatColors.Default}{message}");
+        PrintColoredChat(caller, message, tone);
     }
+
+    private static void PrintColoredChat(CCSPlayerController player, string message, ChatTone tone)
+    {
+        var color = tone switch
+        {
+            ChatTone.Success => ChatColors.Lime,
+            ChatTone.Warning => ChatColors.Gold,
+            ChatTone.Error => ChatColors.LightRed,
+            _ => ChatColors.LightBlue
+        };
+        player.PrintToChat($" {ChatColors.Green}[ShowTriggers] {color}{message}");
+    }
+
+    private static char CategoryChatColor(string category) => category switch
+    {
+        "hurt" => ChatColors.Red,
+        "push" or "multiple" => ChatColors.Green,
+        "once" => ChatColors.Lime,
+        "teleport" => ChatColors.DarkBlue,
+        "clip" => ChatColors.LightPurple,
+        "button" => ChatColors.LightBlue,
+        "breakable" => ChatColors.Orange,
+        "gravity" => ChatColors.Yellow,
+        _ => ChatColors.Silver
+    };
+
+    private enum ChatTone { Info, Success, Warning, Error }
 
     private string GetCategoryStatus()
     {
@@ -461,12 +509,14 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
             .GroupBy(volume => volume.Category.Name)
             .ToDictionary(group => group.Key, group => group.Count());
         return string.Join(", ", _categories.Values.Select(category =>
-            $"{category.Name}={(category.Enabled ? "on" : "off")}({counts.GetValueOrDefault(category.Name)})"));
+            $"{(category.Enabled ? CategoryChatColor(category.Name) : ChatColors.Grey)}{category.Name}"
+            + $"={(category.Enabled ? "on" : "off")}({counts.GetValueOrDefault(category.Name)})"));
     }
 
     private string GetStatus()
     {
-        var beamCount = _trackedVolumes.Sum(volume => volume.Beams.Count(beam => beam is { IsValid: true }));
+        var beamCount = _trackedVolumes.Sum(volume => volume.Beams.Count(beam => beam is { IsValid: true }))
+            + _staticClipBeams.Count;
         var count = _trackedVolumes.Count(volume => volume.Bounds.HasValue);
         var disabled = _trackedVolumes.Count(volume => volume.Disabled);
         return $"v{ModuleVersion} 总开关={(_enabled ? "on" : "off")}，省帧={(_lite ? "on" : "off")}，"
@@ -478,7 +528,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
     private string GetDrawingSummary(int volumeCount) =>
         $"有效外框 {volumeCount} 个，待画 {_pendingVolumes.Count} 个，范围无效 {_trackedVolumes.Count - volumeCount} 个。";
 
-    private int RebuildVisuals()
+    private int RebuildVisuals(bool repairStaticClips = false)
     {
         _failedBeams = 0;
 
@@ -528,6 +578,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
         }
 
         EnsureMovementTimer();
+        RefreshStaticClipVisibility(repairStaticClips);
         StartPendingWork();
         return _trackedVolumes.Count(volume => volume.Bounds.HasValue);
     }
@@ -681,13 +732,13 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
 
     private void StartPendingWork()
     {
-        if (_pendingVolumes.Count > 0 || _pendingRemovals.Count > 0) ProcessPendingWork();
+        if (_pendingVolumes.Count > 0 || _pendingRemovals.Count > 0 || _pendingStaticClips.Count > 0) ProcessPendingWork();
         else StopWorkTimer();
     }
 
     private void EnsureWorkTimer()
     {
-        if (_pendingRemovals.Count == 0 && _pendingVolumes.Count == 0)
+        if (_pendingRemovals.Count == 0 && _pendingVolumes.Count == 0 && _pendingStaticClips.Count == 0)
         {
             StopWorkTimer();
             return;
@@ -698,13 +749,15 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
 
     private void ProcessPendingWork()
     {
+        var hasRemovals = _pendingRemovals.Count > 0;
         for (var removed = 0; removed < MaxRemovalsPerUpdate && _pendingRemovals.TryDequeue(out var beam); removed++)
         {
             if (beam.IsValid) beam.Remove();
         }
 
         Span<CollisionEdge> edges = stackalloc CollisionEdge[EdgesPerVolume];
-        for (var budget = MaxSegmentsPerUpdate; budget >= edges.Length && _pendingVolumes.First is { } first;
+        var budget = MaxSegmentsPerUpdate;
+        for (; budget >= edges.Length && _pendingVolumes.First is { } first;
              budget -= edges.Length)
         {
             var volume = first.Value;
@@ -722,6 +775,7 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
             }
         }
 
+        if (!hasRemovals || _staticClipCapacityChecked) DrawPendingStaticClips(budget);
         EnsureWorkTimer();
     }
 
@@ -752,16 +806,22 @@ public sealed class CS2ShowTriggersPlugin : BasePlugin
         {
             foreach (var beam in volume.Beams)
             {
-                if (beam is not { IsValid: true }) continue;
-                beam.BoltWidth = beam.Width = beam.EndWidth = OutlineWidth;
-                Utilities.SetStateChanged(beam, "CBeam", "m_fWidth");
-                Utilities.SetStateChanged(beam, "CBeam", "m_fEndWidth");
-                ApplyBrightness(beam);
+                ApplyOutlineBrightness(beam);
             }
         }
+        foreach (var beam in _staticClipBeams.Values) ApplyOutlineBrightness(beam);
         foreach (var beam in _testBeams)
         {
             if (beam.IsValid) ApplyBrightness(beam);
+        }
+
+        void ApplyOutlineBrightness(CEnvBeam? beam)
+        {
+            if (beam is not { IsValid: true }) return;
+            beam.BoltWidth = beam.Width = beam.EndWidth = OutlineWidth;
+            Utilities.SetStateChanged(beam, "CBeam", "m_fWidth");
+            Utilities.SetStateChanged(beam, "CBeam", "m_fEndWidth");
+            ApplyBrightness(beam);
         }
 
         void ApplyBrightness(CEnvBeam beam)

@@ -18,7 +18,9 @@ jobs:
 
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Build plugin
         run: dotnet build CS2-ShowTriggers.csproj --configuration Release
@@ -32,25 +34,32 @@ jobs:
             exit 1
           fi
 
-      - name: Package plugin
-        shell: python
+      - name: Package plugin and self-contained Clip extractors
         run: |
-          from pathlib import Path
-          from zipfile import ZIP_DEFLATED, ZipFile
-
-          dll = Path("bin/Release/net8.0/CS2-ShowTriggers.dll")
-          entry = f"CS2-ShowTriggers/{dll.name}"
-          archive = Path("artifacts/CS2-ShowTriggers.zip")
-          archive.parent.mkdir(exist_ok=True)
-          with ZipFile(archive, "w", ZIP_DEFLATED) as package:
-              package.write(dll, entry)
-          with ZipFile(archive) as package:
-              if package.namelist() != [entry] or package.read(entry) != dll.read_bytes():
-                  raise SystemExit("Invalid plugin package")
+          set -euo pipefail
+          python3 tools/package.py
+          for rid in linux-x64 win-x64; do
+            publish_dir=$(mktemp -d "$RUNNER_TEMP/clip-$rid-XXXXXXXX")
+            dotnet publish tools/ClipExtractor/CS2-ShowTriggers-ClipExtractor.csproj \
+              -c Release -r "$rid" --self-contained true -o "$publish_dir"
+            python3 tools/package.py --rid "$rid" --publish-dir "$publish_dir"
+          done
 
       - uses: actions/upload-artifact@v7
         with:
           path: artifacts/CS2-ShowTriggers.zip
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: artifacts/CS2-ShowTriggers-Clip-linux-x64.zip
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: artifacts/CS2-ShowTriggers-Clip-win-x64.zip
           archive: false
           if-no-files-found: error
 
@@ -64,7 +73,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: CS2-ShowTriggers.zip
+          pattern: CS2-ShowTriggers*.zip
+          merge-multiple: true
           skip-decompress: true
 
       - name: Publish release
@@ -73,10 +83,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          packages=(CS2-ShowTriggers.zip CS2-ShowTriggers-Clip-linux-x64.zip CS2-ShowTriggers-Clip-win-x64.zip)
+          for file in "${packages[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Missing or empty package: $file"
+              exit 1
+            fi
+          done
+
           if ! release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets); then
-            gh release create "$GITHUB_REF_NAME" CS2-ShowTriggers.zip --verify-tag \
+            gh release create "$GITHUB_REF_NAME" "${packages[@]}" --verify-tag \
               --title "CS2-ShowTriggers $GITHUB_REF_NAME" --generate-notes \
-              --notes '将 CS2-ShowTriggers.zip 解压到 game/csgo/addons/counterstrikesharp/plugins/。'
+              --notes '任选一个安装包解压到 game/csgo/addons/counterstrikesharp/plugins/。仅安装插件请选择 CS2-ShowTriggers.zip，需要静态 Clip 提取器时请按服务器系统选择 Clip-linux-x64 或 Clip-win-x64 包，内含插件。'
             exit 0
           fi
 
@@ -84,10 +102,16 @@ jobs:
             echo "::error::A draft already exists for this tag. Check it before publishing."
             exit 1
           fi
-          asset=$(jq -c '.assets[] | select(.name == "CS2-ShowTriggers.zip")' <<< "$release")
-          if [[ -z "$asset" ]]; then
-            gh release upload "$GITHUB_REF_NAME" CS2-ShowTriggers.zip
-          elif ! jq -e '.state == "uploaded" and .size > 0' <<< "$asset" >/dev/null; then
-            echo "::error::The existing ZIP upload is incomplete."
-            exit 1
+          missing=()
+          for file in "${packages[@]}"; do
+            asset=$(jq -c --arg name "$file" '.assets[] | select(.name == $name)' <<< "$release")
+            if [[ -z "$asset" ]]; then
+              missing+=("$file")
+            elif ! jq -e '.state == "uploaded" and .size > 0' <<< "$asset" >/dev/null; then
+              echo "::error::The existing upload is incomplete: $file"
+              exit 1
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            gh release upload "$GITHUB_REF_NAME" "${missing[@]}"
           fi
