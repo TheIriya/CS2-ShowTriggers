@@ -79,4 +79,4 @@ TheIriya 编写的 CounterStrikeSharp 插件，直接读取服务器中触发器
 
 每次推送、提交拉取请求或手动运行工作流时，GitHub Actions 都会构建并检查安装包。辅助提取器项目位于 `tools/ClipExtractor/`，使用 .NET 10 和 ValveResourceFormat。
 
-发布新版本时，同步更新项目文件中的 `Version` 和插件中的 `ModuleVersion`，提交后推送对应的 `v` 前缀标签，例如 `v1.5.4`。工作流会核对标签与项目版本，匹配后将安装包上传至 GitHub Releases。重复运行会保留已发布的同名安装包。
+发布新版本时，同步更新 `CS2-ShowTriggers.csproj` 中的 `Version` 和插件中的 `ModuleVersion`，然后把提交推送到 `main`。安装包构建成功后，Actions 会读取项目版本，在这次构建的提交上创建相应的标签（例如 `v1.5.4`），并将三个安装包上传到 GitHub Releases。已有标签指向其他提交时，会跳过该版本的发布。重跑同一提交会补传缺少的安装包。手动推送与项目版本匹配的标签也可以发布。

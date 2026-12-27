@@ -11,6 +11,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,14 +28,22 @@ jobs:
       - name: Build plugin
         run: dotnet build CS2-ShowTriggers.csproj --configuration Release
 
-      - name: Check release version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Read project version
+        id: version
         run: |
-          version="$(dotnet msbuild CS2-ShowTriggers.csproj -getProperty:Version)"
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Expected tag v$version for this project version."
+          set -euo pipefail
+          version=$(dotnet msbuild CS2-ShowTriggers.csproj -nologo -p:Configuration=Release -getProperty:Version)
+          tag="v$version"
+          if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || ! git check-ref-format "refs/tags/$tag"; then
+            echo "::error::Project Version must be usable as a release tag."
             exit 1
           fi
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::Expected tag $tag for this project version."
+            exit 1
+          fi
+          sha=$(git rev-parse HEAD)
+          printf 'tag=%s\nsha=%s\n' "$tag" "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Package plugin and self-contained Clip extractors
         run: |
@@ -65,22 +76,59 @@ jobs:
 
   release:
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && !github.event.deleted && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    concurrency: release-${{ github.ref }}
+    concurrency: release-${{ needs.build.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.build.outputs.tag }}
     steps:
+      - name: Create or verify release tag
+        id: tag
+        env:
+          BUILT_SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tag_ref="refs/tags/$RELEASE_TAG"
+          target=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" \
+            --jq ".[] | select(.ref == \"$tag_ref\") | .object")
+
+          if [[ -z "$target" ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::$RELEASE_TAG was removed after this workflow was triggered."
+              exit 1
+            fi
+            gh api --method POST "repos/$GH_REPO/git/refs" --silent \
+              -f ref="$tag_ref" -f sha="$BUILT_SHA"
+          else
+            while [[ "$(jq -r '.type' <<< "$target")" == tag ]]; do
+              tag_sha=$(jq -r '.sha' <<< "$target")
+              target=$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq '.object')
+            done
+
+            if ! jq -e --arg sha "$BUILT_SHA" '.type == "commit" and .sha == $sha' <<< "$target" >/dev/null; then
+              if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+                echo "::notice::$RELEASE_TAG already points to a different commit. Increment the project version to publish a new release."
+                exit 0
+              fi
+              echo "::error::$RELEASE_TAG no longer points to the commit that was built."
+              exit 1
+            fi
+          fi
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@v8
+        if: steps.tag.outputs.publish == 'true'
         with:
           pattern: CS2-ShowTriggers*.zip
           merge-multiple: true
           skip-decompress: true
 
       - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+        if: steps.tag.outputs.publish == 'true'
         run: |
           set -euo pipefail
           packages=(CS2-ShowTriggers.zip CS2-ShowTriggers-Clip-linux-x64.zip CS2-ShowTriggers-Clip-win-x64.zip)
@@ -91,9 +139,9 @@ jobs:
             fi
           done
 
-          if ! release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets); then
-            gh release create "$GITHUB_REF_NAME" "${packages[@]}" --verify-tag \
-              --title "CS2-ShowTriggers $GITHUB_REF_NAME" --generate-notes \
+          if ! release=$(gh release view "$RELEASE_TAG" --json isDraft,assets); then
+            gh release create "$RELEASE_TAG" "${packages[@]}" --verify-tag \
+              --title "CS2-ShowTriggers $RELEASE_TAG" --generate-notes \
               --notes '任选一个安装包解压到 game/csgo/addons/counterstrikesharp/plugins/。仅安装插件请选择 CS2-ShowTriggers.zip，需要静态 Clip 提取器时请按服务器系统选择 Clip-linux-x64 或 Clip-win-x64 包，内含插件。'
             exit 0
           fi
@@ -113,5 +161,5 @@ jobs:
             fi
           done
           if (( ${#missing[@]} > 0 )); then
-            gh release upload "$GITHUB_REF_NAME" "${missing[@]}"
+            gh release upload "$RELEASE_TAG" "${missing[@]}"
           fi
