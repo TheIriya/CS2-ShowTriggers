@@ -1,0 +1,46 @@
+# .NET builds and distributable packages
+[Bb]in/
+[Oo]bj/
+/artifacts/
+/publish/
+TestResults/
+*.zip
+*.nupkg
+*.snupkg
+*.dll
+*.pdb
+*.exe
+
+# Local editors, environment and diagnostics
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.DotSettings.user
+.env
+.env.*
+!.env.example
+*.log
+*.dmp
+*.tmp
+Thumbs.db
+.DS_Store
+
+# SteamCMD, workshop and map data
+/steamcmd/
+/steamapps/
+/appcache/
+/config/
+/logs/
+/package/
+/public/
+/siteserverui/
+/userdata/
+/.crash
+/ssfn*
+*.vdf
+*.vpk
+*.acf
+*.vpk.cache
+/ShowTriggersGeometry/

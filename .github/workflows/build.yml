@@ -1,0 +1,93 @@
+name: Build CS2-ShowTriggers
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build plugin
+        run: dotnet build CS2-ShowTriggers.csproj --configuration Release
+
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version="$(dotnet msbuild CS2-ShowTriggers.csproj -getProperty:Version)"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version for this project version."
+            exit 1
+          fi
+
+      - name: Package plugin
+        shell: python
+        run: |
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          dll = Path("bin/Release/net8.0/CS2-ShowTriggers.dll")
+          entry = f"CS2-ShowTriggers/{dll.name}"
+          archive = Path("artifacts/CS2-ShowTriggers.zip")
+          archive.parent.mkdir(exist_ok=True)
+          with ZipFile(archive, "w", ZIP_DEFLATED) as package:
+              package.write(dll, entry)
+          with ZipFile(archive) as package:
+              if package.namelist() != [entry] or package.read(entry) != dll.read_bytes():
+                  raise SystemExit("Invalid plugin package")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: artifacts/CS2-ShowTriggers.zip
+          archive: false
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: CS2-ShowTriggers.zip
+          skip-decompress: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets); then
+            gh release create "$GITHUB_REF_NAME" CS2-ShowTriggers.zip --verify-tag \
+              --title "CS2-ShowTriggers $GITHUB_REF_NAME" --generate-notes \
+              --notes '将 CS2-ShowTriggers.zip 解压到 game/csgo/addons/counterstrikesharp/plugins/。'
+            exit 0
+          fi
+
+          if jq -e '.isDraft' <<< "$release" >/dev/null; then
+            echo "::error::A draft already exists for this tag. Check it before publishing."
+            exit 1
+          fi
+          asset=$(jq -c '.assets[] | select(.name == "CS2-ShowTriggers.zip")' <<< "$release")
+          if [[ -z "$asset" ]]; then
+            gh release upload "$GITHUB_REF_NAME" CS2-ShowTriggers.zip
+          elif ! jq -e '.state == "uploaded" and .size > 0' <<< "$asset" >/dev/null; then
+            echo "::error::The existing ZIP upload is incomplete."
+            exit 1
+          fi
