@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Numerics;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Commands;
@@ -13,8 +14,15 @@ public sealed partial class CS2ShowTriggersPlugin
     // Source 2 uses 14-bit networked entity indices. Leave room for gameplay entities.
     private const int NetworkedEntitySlots = 1 << 14;
     private const int NetworkedEntityReserve = 256;
+    // The group switch supplies the default for every type. Overrides flip individual types.
+    private readonly HashSet<string> _clipTypeOverrides = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, CEnvBeam> _staticClipBeams = [];
     private readonly Queue<int> _pendingStaticClips = [];
+    private readonly HashSet<int> _staticClipTypeEdges = [];
+    private readonly List<Vector3> _staticClipViewerPositions = [];
+    private HashSet<int> _visibleStaticClipEdges = [];
+    private HashSet<int> _staticClipQueryBuffer = [];
+    private int _staticClipRangeTick;
     private StaticClipGeometry? _staticClips;
     private string? _clipMapName;
     private string? _clipSelectedWorkshopId;
@@ -22,11 +30,18 @@ public sealed partial class CS2ShowTriggersPlugin
     private CancellationTokenSource? _clipLoadCancellation;
     private Task<StaticClipGeometry>? _clipLoad;
     private ClipLoadProgress? _clipProgress;
-    private bool _staticClipCapacityChecked;
+    private int? _staticClipCapacity;
     private string? _staticClipDrawFailure;
     private CounterStrikeSharp.API.Modules.Timers.Timer? _clipTimer;
     private string _clipLoadStatus = "尚未读取";
     private ChatTone _clipStatusTone = ChatTone.Info;
+
+    private bool IsStaticClipRequested => _enabled && (_categories["clip"].Enabled || _clipTypeOverrides.Count != 0);
+
+    private static bool IsClipTypeName(string name) => name.EndsWith("clip", StringComparison.OrdinalIgnoreCase)
+        && name.All(character => char.IsAsciiLetterOrDigit(character) || character == '_');
+
+    private bool IsStaticClipTypeEnabled(string name) => _categories["clip"].Enabled != _clipTypeOverrides.Contains(name);
 
     private void OnClipExtractCommand(CCSPlayerController? caller, CommandInfo command)
     {
@@ -39,14 +54,10 @@ public sealed partial class CS2ShowTriggersPlugin
             return;
         }
 
+        var startedAt = Stopwatch.GetTimestamp();
         StartClipExtraction(force: true, requestedId);
         ReplyClipLoad(caller, command);
-    }
-
-    private void EnsureStaticClipDisplay(CCSPlayerController? caller, CommandInfo command)
-    {
-        if (_staticClips is null && _clipLoad is null) StartClipExtraction(force: false);
-        ReplyClipLoad(caller, command);
+        if (IsStaticClipRequested && _clipLoad is not null) WatchDrawing(caller, startedAt);
     }
 
     private void ReplyClipLoad(CCSPlayerController? caller, CommandInfo command)
@@ -125,9 +136,18 @@ public sealed partial class CS2ShowTriggersPlugin
         if (previous is not null) progress.Subscribers.UnionWith(previous.Subscribers);
         _clipProgress = progress;
         _clipStatusTone = ChatTone.Info;
-        _clipLoad = Task.Run(
-            () => ClipExtractorClient.Load(directory, gameDirectory, map, force, token,
-                stage => progress.Stage = stage, mountedIds, workshopId), token);
+        _clipLoad = Task.Run(() =>
+        {
+            try
+            {
+                return ClipExtractorClient.Load(directory, gameDirectory, map, force, token,
+                    stage => progress.Stage = stage, mountedIds, workshopId);
+            }
+            finally
+            {
+                progress.MarkFinished();
+            }
+        }, token);
         EnsureClipTimer();
     }
 
@@ -148,14 +168,14 @@ public sealed partial class CS2ShowTriggersPlugin
                 ClearStaticClipDrawing();
                 _staticClips = load.Result;
                 _clipSelectedWorkshopId = progress.WorkshopId;
-                _clipLoadStatus = $"已就绪{progress.WorkshopLabel}，用时 {progress.Elapsed.TotalSeconds:0.0} 秒";
+                _clipLoadStatus = $"已就绪{progress.WorkshopLabel}";
                 _clipStatusTone = ChatTone.Success;
                 Logger.LogInformation("Loaded {Count} static Clip edges ({Types}).",
                     _staticClips.Edges.Length, string.Join(", ", _staticClips.Types));
-                RefreshStaticClipVisibility();
-                StartPendingWork();
                 NotifyClipSubscribers(progress,
-                    $"静态 Clip：{_clipLoadStatus}，载入 {_staticClips.Edges.Length} 条线段。", ChatTone.Success);
+                    $"静态 Clip：{_clipLoadStatus}，用时 {progress.Elapsed.TotalSeconds:0.0} 秒，载入 {_staticClips.Edges.Length} 条线段。", ChatTone.Success);
+                UpdateMovingVolumes(staticClipsLoaded: true);
+                StartPendingWork();
             }
             else
             {
@@ -169,10 +189,10 @@ public sealed partial class CS2ShowTriggersPlugin
                     _ => "解析失败"
                 };
                 var detail = _staticClips is null ? "详见服务端日志" : "已保留现有数据，详见服务端日志";
-                _clipLoadStatus = $"{reason}，用时 {progress.Elapsed.TotalSeconds:0.0} 秒，{detail}";
+                _clipLoadStatus = $"{reason}，{detail}";
                 _clipStatusTone = ChatTone.Error;
                 Logger.LogWarning(error, "Could not load static Clip geometry.");
-                NotifyClipSubscribers(progress, StaticClipStatus(), ChatTone.Error);
+                NotifyClipSubscribers(progress, $"静态 Clip：{_clipLoadStatus}。", ChatTone.Error);
             }
         }
         else if (_clipProgress is { Subscribers.Count: > 0 } progress)
@@ -187,36 +207,84 @@ public sealed partial class CS2ShowTriggersPlugin
             }
         }
 
-        if (_clipLoad is null) StopClipTimer();
+        if (_clipLoad is null)
+        {
+            StopClipTimer();
+            TryNotifyDrawingComplete();
+        }
     }
 
-    private void RefreshStaticClipVisibility(bool repair = false)
+    private void UpdateStaticClipRange(bool force)
     {
-        if (!_enabled || !_categories["clip"].Enabled)
+        if (!IsStaticClipRequested || _staticClips is null) return;
+        if (DrawWholeMap && !force) return;
+        if (!force && ++_staticClipRangeTick < 2) return;
+        _staticClipRangeTick = 0;
+        RefreshStaticClipVisibility(force: force);
+    }
+
+    private void RefreshStaticClipVisibility(bool refreshTypes = false, bool repair = false, bool force = false)
+    {
+        if (!IsStaticClipRequested)
         {
             ClearStaticClipDrawing();
             return;
         }
 
-        if (_staticClips is not { Edges.Length: > 0 } geometry || _staticClipDrawFailure is not null) return;
-        if (repair)
+        if (_staticClips is not { } geometry) return;
+        if (!refreshTypes && !repair && !force && _staticClipViewerPositions.SequenceEqual(_viewerPositions)) return;
+
+        _staticClipViewerPositions.Clear();
+        _staticClipViewerPositions.AddRange(_viewerPositions);
+        var allTypesEnabled = _categories["clip"].Enabled && _clipTypeOverrides.Count == 0;
+        if (refreshTypes)
         {
-            foreach (var (index, beam) in _staticClipBeams)
-            {
-                if (!beam.IsValid) _staticClipBeams.Remove(index);
-            }
-            _pendingStaticClips.Clear();
+            _staticClipTypeEdges.Clear();
+            if (!allTypesEnabled) _staticClipTypeEdges.UnionWith(geometry.GetEdgeIndices(IsStaticClipTypeEnabled));
         }
 
-        if (_pendingStaticClips.Count != 0 || _staticClipBeams.Count == geometry.Edges.Length) return;
-        if (geometry.Edges.Length > NetworkedEntitySlots - NetworkedEntityReserve)
+        _staticClipQueryBuffer.Clear();
+        if (DrawWholeMap)
         {
-            StopStaticClipDrawing("全图线段数超过引擎可用的网络实体容量");
+            if (allTypesEnabled)
+            {
+                for (var index = 0; index < geometry.Edges.Length; index++) _staticClipQueryBuffer.Add(index);
+            }
+            else _staticClipQueryBuffer.UnionWith(_staticClipTypeEdges);
+        }
+        else
+        {
+            foreach (var position in _viewerPositions)
+                geometry.SpatialIndex.FindWithinRadius(position, DrawRadiusSquared, _staticClipQueryBuffer);
+            if (!allTypesEnabled) _staticClipQueryBuffer.IntersectWith(_staticClipTypeEdges);
+        }
+
+        var selectionChanged = !_visibleStaticClipEdges.SetEquals(_staticClipQueryBuffer);
+        var retry = _staticClipDrawFailure is not null && (refreshTypes || force);
+        if (!selectionChanged && !repair && !retry) return;
+
+        (_visibleStaticClipEdges, _staticClipQueryBuffer) = (_staticClipQueryBuffer, _visibleStaticClipEdges);
+        _pendingStaticClips.Clear();
+        foreach (var (index, beam) in _staticClipBeams)
+        {
+            if (beam.IsValid && _visibleStaticClipEdges.Contains(index)) continue;
+            if (beam.IsValid) _pendingRemovals.AddLast(beam);
+            _staticClipBeams.Remove(index);
+        }
+
+        if (_visibleStaticClipEdges.Count > NetworkedEntitySlots - NetworkedEntityReserve)
+        {
+            if (_staticClipDrawFailure is null || retry)
+                StopStaticClipDrawing("选中的线段数超过引擎可用的网络实体容量");
             return;
         }
 
-        _staticClipCapacityChecked = false;
-        for (var index = 0; index < geometry.Edges.Length; index++)
+        if (retry) _staticClipCapacity = null;
+        if (_staticClipDrawFailure is not null && _staticClipCapacity is int capacity && _visibleStaticClipEdges.Count > capacity)
+            return;
+
+        _staticClipDrawFailure = null;
+        foreach (var index in _visibleStaticClipEdges)
         {
             if (!_staticClipBeams.ContainsKey(index)) _pendingStaticClips.Enqueue(index);
         }
@@ -225,23 +293,24 @@ public sealed partial class CS2ShowTriggersPlugin
     private void DrawPendingStaticClips(int remainingBudget)
     {
         if (remainingBudget <= 0 || _pendingStaticClips.Count == 0 || _staticClips is not { } geometry) return;
-        if (!_staticClipCapacityChecked)
+        if (_staticClipCapacity is null || _visibleStaticClipEdges.Count > _staticClipCapacity.Value)
         {
             if (_pendingRemovals.Count != 0) return;
             var occupied = Utilities.GetAllEntities().Count(entity => entity.Index < NetworkedEntitySlots);
             var available = Math.Max(0, NetworkedEntitySlots - NetworkedEntityReserve - occupied);
+            _staticClipCapacity = _staticClipBeams.Count + available;
             if (_pendingStaticClips.Count > available)
             {
                 StopStaticClipDrawing($"当前网络实体槽位不足，需要 {_pendingStaticClips.Count} 个，可用 {available} 个");
                 return;
             }
-            _staticClipCapacityChecked = true;
         }
 
         for (var drawn = 0; drawn < remainingBudget && _pendingStaticClips.TryDequeue(out var index); drawn++)
         {
             if (CreateBeam(geometry.Edges[index], _categories["clip"].Color, OutlineWidth) is not { } beam)
             {
+                _staticClipCapacity = null;
                 StopStaticClipDrawing("引擎创建 Beam 失败");
                 return;
             }
@@ -254,15 +323,20 @@ public sealed partial class CS2ShowTriggersPlugin
         _pendingStaticClips.Clear();
         _staticClipDrawFailure = reason;
         Logger.LogWarning("Stopped static Clip drawing after {Drawn}/{Total} edges. {Reason}",
-            _staticClipBeams.Count, _staticClips?.Edges.Length, reason);
+            _staticClipBeams.Count, _visibleStaticClipEdges.Count, reason);
     }
 
     private void ClearStaticClipDrawing()
     {
-        _staticClipCapacityChecked = false;
+        _staticClipCapacity = null;
         _staticClipDrawFailure = null;
+        _staticClipViewerPositions.Clear();
+        _staticClipTypeEdges.Clear();
+        _visibleStaticClipEdges.Clear();
+        _staticClipQueryBuffer.Clear();
+        _staticClipRangeTick = 0;
         _pendingStaticClips.Clear();
-        foreach (var beam in _staticClipBeams.Values) _pendingRemovals.Enqueue(beam);
+        foreach (var beam in _staticClipBeams.Values) _pendingRemovals.AddLast(beam);
         _staticClipBeams.Clear();
     }
 
@@ -303,9 +377,10 @@ public sealed partial class CS2ShowTriggersPlugin
     {
         if (_clipProgress is { } progress) return progress.Message;
         if (_staticClips is not { } geometry) return $"静态 Clip：{_clipLoadStatus}。";
-        var types = geometry.Types.Length == 0 ? "无" : string.Join(", ", geometry.Types);
+        var types = geometry.Types.Length == 0 ? "无" : string.Join(", ", geometry.Types.Select(type =>
+            $"{type}={(IsStaticClipRequested && IsStaticClipTypeEnabled(type) ? "on" : "off")}"));
         var drawing = _staticClipDrawFailure is { } reason ? $"绘制停止（{reason}）" : $"待画 {_pendingStaticClips.Count} 条";
-        return $"静态 Clip：{_clipLoadStatus}，{types}，共 {geometry.Edges.Length} 条，已画 {_staticClipBeams.Count} 条，{drawing}。";
+        return $"静态 Clip：{_clipLoadStatus}，{types}，地图共 {geometry.Edges.Length} 条，选中 {_visibleStaticClipEdges.Count} 条，已画 {_staticClipBeams.Count} 条，{drawing}。";
     }
 
     private static void NotifyClipSubscribers(ClipLoadProgress progress, string message, ChatTone tone)
@@ -330,13 +405,22 @@ public sealed partial class CS2ShowTriggersPlugin
     private sealed class ClipLoadProgress(bool force, string? workshopId)
     {
         private readonly long _startedAt = Stopwatch.GetTimestamp();
+        private long _finishedAt;
 
         public bool Forced { get; } = force;
         public string? WorkshopId { get; } = workshopId;
         public string WorkshopLabel => WorkshopId is { } id ? $"（Workshop {id}）" : "";
         public volatile ClipExtractionStage Stage;
         public HashSet<ulong> Subscribers { get; } = [];
-        public TimeSpan Elapsed => Stopwatch.GetElapsedTime(_startedAt);
+        public TimeSpan Elapsed
+        {
+            get
+            {
+                var finishedAt = Volatile.Read(ref _finishedAt);
+                return finishedAt == 0 ? Stopwatch.GetElapsedTime(_startedAt) : Stopwatch.GetElapsedTime(_startedAt, finishedAt);
+            }
+        }
+        public void MarkFinished() => Volatile.Write(ref _finishedAt, Stopwatch.GetTimestamp());
         public ClipExtractionStage LastReportedStage { get; set; }
         public TimeSpan LastReportedAt { get; set; }
 

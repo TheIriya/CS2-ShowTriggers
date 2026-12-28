@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>CS2-ShowTriggers</AssemblyName>
     <RootNamespace>CS2ShowTriggers</RootNamespace>
-    <Version>1.5.4</Version>
+    <Version>1.5.5</Version>
     <Authors>TheIriya</Authors>
     <EnableDefaultItems>false</EnableDefaultItems>
   </PropertyGroup>

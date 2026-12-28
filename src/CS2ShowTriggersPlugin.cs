@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using Vector3 = System.Numerics.Vector3;
@@ -15,6 +16,8 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
 {
     private const string AdminPermission = "@css/generic";
     private const float TestBeamWidth = 3.0f;
+    private const float DefaultDrawRadius = 2000f;
+    private const uint ButtonToggleSpawnFlag = 1 << 5;
     private static readonly Color DisabledColor = Color.FromArgb(255, 135, 135, 135);
     private const int MaxSegmentsPerUpdate = 24;
     private const int MaxRemovalsPerUpdate = 48;
@@ -40,9 +43,11 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
     };
 
     private readonly List<CEnvBeam> _testBeams = [];
-    private readonly Queue<CEnvBeam> _pendingRemovals = [];
+    private readonly LinkedList<CEnvBeam> _pendingRemovals = [];
     private readonly LinkedList<TrackedVolume> _pendingVolumes = [];
-    private readonly List<TrackedVolume> _trackedVolumes = [];
+    private readonly Dictionary<nint, TrackedVolume> _trackedVolumes = [];
+    private List<Vector3> _viewerPositions = [];
+    private List<Vector3> _viewerPositionBuffer = [];
     private CounterStrikeSharp.API.Modules.Timers.Timer? _workTimer;
     private CounterStrikeSharp.API.Modules.Timers.Timer? _movementTimer;
     private int _failedBeams;
@@ -50,18 +55,23 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
     private bool _lite;
     private bool _hideDisabled;
     private float _brightness = 3f;
+    private float _drawRadius = DefaultDrawRadius;
 
     private int EdgesPerVolume => _lite ? CollisionBox.FaceEdges : CollisionBox.BoxEdges;
     private float OutlineWidth => 1f + (_brightness - 1f) * 0.25f;
+    private float DrawRadiusSquared => _drawRadius * _drawRadius;
+    private bool DrawWholeMap => _drawRadius == 0;
+    private string DrawRangeLabel => DrawWholeMap ? "全图（0）" : $"半径 {_drawRadius:0.##}";
 
     public override string ModuleName => "CS2-ShowTriggers";
-    public override string ModuleVersion => "1.5.4";
+    public override string ModuleVersion => "1.5.5";
     public override string ModuleAuthor => "TheIriya";
     public override string ModuleDescription => "Draws runtime bounds of triggers, clips, buttons and breakables.";
 
     public override void Load(bool hotReload)
     {
         AddCommand("css_showtriggers", "Enable or disable trigger outlines", OnShowTriggersCommand);
+        AddCommand("css_st", "Enable or disable trigger outlines", OnShowTriggersCommand);
         AddCommand("css_showtriggers_type", "Enable or disable a trigger outline category", OnCategoryCommand);
         AddCommand("css_showtriggers_test", "Draw a short test beam in front of you", OnTestBeamCommand);
         AddCommand("css_showtriggers_near", "Report nearby trigger bounds", OnNearbyCommand);
@@ -70,6 +80,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
         RegisterListener<Listeners.OnMapEnd>(OnMapEnd);
         RegisterListener<Listeners.OnTick>(UpdateDisabledStates);
         RegisterListener<Listeners.OnEntitySpawned>(OnEntitySpawned);
+        RegisterListener<Listeners.OnEntityDeleted>(OnEntityDeleted);
         RegisterEventHandler<EventServerSpawn>(OnClipServerSpawn);
         RegisterEventHandler<EventRoundStart>((@event, info) =>
         {
@@ -98,11 +109,14 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
     private void ResetMapVisuals()
     {
         _enabled = false;
+        _drawingSubscribers.Clear();
         ResetStaticClips();
         StopMovementTimer();
         StopWorkTimer();
-        foreach (var volume in _trackedVolumes) ReleaseBeams(volume);
+        foreach (var volume in _trackedVolumes.Values) ReleaseBeams(volume);
         _trackedVolumes.Clear();
+        _viewerPositions.Clear();
+        _viewerPositionBuffer.Clear();
         _pendingVolumes.Clear();
         _failedBeams = 0;
         foreach (var beam in _pendingRemovals.Concat(_testBeams))
@@ -120,6 +134,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
 
     private void SetCategories(IReadOnlySet<string> enabled)
     {
+        _clipTypeOverrides.Clear();
         foreach (var category in _categories.Values)
         {
             category.Enabled = enabled.Contains(category.Name);
@@ -133,191 +148,246 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
             return;
         }
 
-        if (command.ArgCount < 2)
+        var startedAt = Stopwatch.GetTimestamp();
+        var action = command.ArgCount >= 2 ? command.GetArg(1).ToLowerInvariant() : "toggle";
+        if (action == "status")
         {
-            _enabled = !_enabled;
+            Reply(caller, command, GetStatus());
+            Reply(caller, command, GetCategoryStatus());
+            Reply(caller, command, StaticClipStatus(), _staticClipDrawFailure is null ? _clipStatusTone : ChatTone.Warning);
+            return;
         }
-        else
+
+        if (action is "r" or "radius")
         {
-            var action = command.GetArg(1).ToLowerInvariant();
-            if (action == "status")
+            OnDrawRadiusCommand(caller, command, startedAt);
+            return;
+        }
+
+        if (action == "disabled")
+        {
+            var mode = command.ArgCount == 3 ? command.GetArg(2).ToLowerInvariant() : "";
+            if (mode is not ("gray" or "grey" or "hide"))
             {
-                Reply(caller, command, GetStatus());
-                Reply(caller, command, GetCategoryStatus());
-                Reply(caller, command, StaticClipStatus(), _staticClipDrawFailure is null ? _clipStatusTone : ChatTone.Warning);
+                Reply(caller, command, "用法：!st disabled <gray|hide>", ChatTone.Warning);
                 return;
             }
 
-            if (action == "disabled")
+            var hide = mode == "hide";
+            var drawing = false;
+            if (_hideDisabled != hide)
             {
-                var mode = command.ArgCount == 3 ? command.GetArg(2).ToLowerInvariant() : "";
-                if (mode is not ("gray" or "grey" or "hide"))
+                if (caller is not null) _drawingSubscribers.Remove(caller.SteamID);
+                _hideDisabled = hide;
+                foreach (var volume in _trackedVolumes.Values)
                 {
-                    Reply(caller, command, "用法：css_showtriggers disabled <gray|hide>", ChatTone.Warning);
-                    return;
-                }
-
-                var hide = mode == "hide";
-                if (_hideDisabled != hide)
-                {
-                    _hideDisabled = hide;
-                    foreach (var volume in _trackedVolumes)
+                    if (volume.Entity.IsValid && (volume.Disabled || IsDisabled(volume.Entity)))
                     {
-                        if (volume.Entity.IsValid && (volume.Disabled || IsDisabled(volume.Entity)))
-                        {
-                            RefreshVisibility(volume);
-                        }
+                        RefreshVisibility(volume);
                     }
-                    StartPendingWork();
                 }
-                Reply(caller, command, hide ? "禁用实体已设为隐藏。" : "禁用实体已设为灰色显示。", ChatTone.Success);
-                return;
+                drawing = !hide && _enabled && _pendingVolumes.Count > 0;
+                StartPendingWork();
             }
-
-            if (action == "brightness")
-            {
-                if (command.ArgCount != 3 ||
-                    !float.TryParse(command.GetArg(2), NumberStyles.Float, CultureInfo.InvariantCulture, out var brightness)
-                    || !float.IsFinite(brightness) || brightness is < 1 or > 8)
-                {
-                    Reply(caller, command, "用法：css_showtriggers brightness <1-8>，默认 3。", ChatTone.Warning);
-                    return;
-                }
-
-                if (brightness != _brightness)
-                {
-                    _brightness = brightness;
-                    UpdateBrightness();
-                }
-                Reply(caller, command, $"Beam 亮度倍率 {_brightness:0.##}，线宽 {OutlineWidth:0.##}。", ChatTone.Success);
-                return;
-            }
-
-            if (action == "lite")
-            {
-                var mode = command.ArgCount >= 3 ? command.GetArg(2).ToLowerInvariant() : "toggle";
-                if (!TryApplyAction(mode, _lite, out var lite))
-                {
-                    Reply(caller, command, "用法：css_showtriggers lite [on|off|toggle]", ChatTone.Warning);
-                    return;
-                }
-
-                if (_lite != lite)
-                {
-                    _lite = lite;
-                    RebuildVisuals();
-                }
-                Reply(caller, command, _lite
-                    ? "省帧模式已开启，每个实体只画最大面的 4 条边。"
-                    : "省帧模式已关闭，每个实体画完整外框的 12 条边。", ChatTone.Success);
-                return;
-            }
-
-            if (action == "all")
-            {
-                var allAction = command.ArgCount >= 3
-                    ? command.GetArg(2).ToLowerInvariant()
-                    : "toggle";
-
-                if (!TryApplyAction(allAction, _enabled, out var allEnabled))
-                {
-                    Reply(caller, command, "用法：css_showtriggers all [on|off|toggle]", ChatTone.Warning);
-                    return;
-                }
-
-                var hasCategoryChanges = _categories.Values.Any(category =>
-                    category.Enabled != (allEnabled && DefaultCategories.Contains(category.Name)));
-                if (_enabled == allEnabled && !hasCategoryChanges)
-                {
-                    var unchangedMessage = allEnabled
-                        ? $"默认类别（{DefaultCategoryNames}）已经开启。"
-                        : "所有触发器已经关闭。";
-                    Reply(caller, command, unchangedMessage);
-                    if (allEnabled) EnsureStaticClipDisplay(caller, command);
-                    return;
-                }
-
-                _enabled = allEnabled;
-                SetCategories(allEnabled ? DefaultCategories : new HashSet<string>());
-
-                var allCategoryVolumeCount = RebuildVisuals();
-                var allMessage = allEnabled
-                    ? $"默认类别（{DefaultCategoryNames}）显示已开启"
-                    : "所有触发器显示已关闭";
-                Reply(caller, command, $"{allMessage}。{GetDrawingSummary(allCategoryVolumeCount)}", ChatTone.Success);
-                if (allEnabled) EnsureStaticClipDisplay(caller, command);
-                return;
-            }
-
-            if (!TryApplyAction(action, _enabled, out var enabled))
-            {
-                Reply(caller, command, "用法：css_showtriggers [on|off|toggle|status|all|lite|disabled gray/hide|brightness 1-8]", ChatTone.Warning);
-                return;
-            }
-
-            if (_enabled == enabled && (!enabled || _categories.Values.Any(category => category.Enabled)))
-            {
-                Reply(caller, command, $"总开关已经是{(enabled ? "开启" : "关闭")}状态。");
-                if (enabled && _categories["clip"].Enabled) EnsureStaticClipDisplay(caller, command);
-                return;
-            }
-
-            _enabled = enabled;
+            Reply(caller, command, hide ? "禁用实体已设为隐藏。" : "禁用实体已设为灰色显示。", ChatTone.Success);
+            if (drawing) WatchDrawing(caller, startedAt);
+            return;
         }
 
-        if (_enabled && !_categories.Values.Any(category => category.Enabled))
+        if (action == "brightness")
         {
-            SetCategories(DefaultCategories);
+            if (command.ArgCount != 3 ||
+                !float.TryParse(command.GetArg(2), NumberStyles.Float, CultureInfo.InvariantCulture, out var brightness)
+                || !float.IsFinite(brightness) || brightness is < 1 or > 8)
+            {
+                Reply(caller, command, "用法：!st brightness <1-8>，默认 3。", ChatTone.Warning);
+                return;
+            }
+
+            if (brightness != _brightness)
+            {
+                _brightness = brightness;
+                UpdateBrightness();
+            }
+            Reply(caller, command, $"Beam 亮度倍率 {_brightness:0.##}，线宽 {OutlineWidth:0.##}。", ChatTone.Success);
+            return;
         }
-        var volumeCount = RebuildVisuals();
-        Reply(caller, command, $"总开关已{(_enabled ? "开启" : "关闭")}。{GetDrawingSummary(volumeCount)}", ChatTone.Success);
-        if (_enabled && _categories["clip"].Enabled) EnsureStaticClipDisplay(caller, command);
+
+        if (action == "lite")
+        {
+            var mode = command.ArgCount >= 3 ? command.GetArg(2).ToLowerInvariant() : "toggle";
+            if (command.ArgCount > 3 || !TryApplyAction(mode, _lite, out var lite))
+            {
+                Reply(caller, command, "用法：!st lite [on/off]", ChatTone.Warning);
+                return;
+            }
+
+            var changed = _lite != lite;
+            _lite = lite;
+            var liteMessage = lite
+                ? "省帧模式已开启，每个实体只画最大面的 4 条边。"
+                : "省帧模式已关闭，每个实体画完整外框的 12 条边。";
+            UpdateDisplay(caller, command, liteMessage, startedAt, rebuild: changed, notifyDrawing: changed && _enabled, reportClipLoad: false);
+            return;
+        }
+
+        if (action == "all")
+        {
+            var allAction = command.ArgCount >= 3
+                ? command.GetArg(2).ToLowerInvariant()
+                : "toggle";
+
+            if (command.ArgCount > 3 || !TryApplyAction(allAction, _enabled, out var allEnabled))
+            {
+                Reply(caller, command, "用法：!st all [on/off]", ChatTone.Warning);
+                return;
+            }
+
+            var hasCategoryChanges = _clipTypeOverrides.Count != 0 || _categories.Values.Any(category =>
+                category.Enabled != (allEnabled && DefaultCategories.Contains(category.Name)));
+            if (_enabled == allEnabled && !hasCategoryChanges)
+            {
+                var unchangedMessage = allEnabled
+                    ? $"默认类别（{DefaultCategoryNames}）已经开启。"
+                    : "所有触发器已经关闭。";
+                UpdateDisplay(caller, command, unchangedMessage, startedAt, rebuild: false, notifyDrawing: allEnabled, reportClipLoad: true);
+                return;
+            }
+
+            _enabled = allEnabled;
+            SetCategories(allEnabled ? DefaultCategories : new HashSet<string>());
+
+            var allMessage = allEnabled
+                ? $"默认类别（{DefaultCategoryNames}）显示已开启。"
+                : "所有触发器显示已关闭。";
+            UpdateDisplay(caller, command, allMessage, startedAt, rebuild: true, notifyDrawing: allEnabled, reportClipLoad: true);
+            return;
+        }
+
+        var categoryName = NormalizeCategoryName(action);
+        if (IsCategoryName(categoryName))
+        {
+            ApplyCategoryCommand(caller, command, categoryName, startedAt);
+            return;
+        }
+
+        if (command.ArgCount > 2 || !TryApplyAction(action, _enabled, out var enabled))
+        {
+            ReplyCategoryUsage(caller, command);
+            return;
+        }
+
+        var rebuild = _enabled != enabled || (enabled && !HasSelectedCategories);
+        _enabled = enabled;
+        if (enabled && !HasSelectedCategories) SetCategories(DefaultCategories);
+        var state = enabled ? "开启" : "关闭";
+        var message = rebuild ? $"总开关已{state}。" : $"总开关已经{state}。";
+        UpdateDisplay(caller, command, message, startedAt, rebuild, notifyDrawing: enabled, reportClipLoad: true);
     }
 
     private void OnCategoryCommand(CCSPlayerController? caller, CommandInfo command)
     {
-        if (!HasAdminAccess(caller, command))
+        if (!HasAdminAccess(caller, command)) return;
+        var category = NormalizeCategoryName(command.ArgCount >= 2 ? command.GetArg(1).ToLowerInvariant() : "");
+        if (IsCategoryName(category)) ApplyCategoryCommand(caller, command, category, Stopwatch.GetTimestamp());
+        else ReplyCategoryUsage(caller, command);
+    }
+
+    private static string NormalizeCategoryName(string name)
+    {
+        if (name.StartsWith("trigger_", StringComparison.Ordinal)) name = name[8..];
+        return name == "break" ? "breakable" : name;
+    }
+
+    private bool IsCategoryName(string name) => _categories.ContainsKey(name) || IsClipTypeName(name)
+        || (_staticClips?.Types.Contains(name, StringComparer.OrdinalIgnoreCase) ?? false);
+
+    private void ReplyCategoryUsage(CCSPlayerController? caller, CommandInfo command)
+    {
+        Reply(caller, command, "用法：!st <all 或类别> [on/off]，省略 on/off 时切换。", ChatTone.Warning);
+        Reply(caller, command, $"类别：{string.Join('、', _categories.Keys)}、playerclip、npcclip、csgo_grenadeclip、navclip 等。查询：!st status。半径：!st r [数值]", ChatTone.Info);
+    }
+
+    private bool HasSelectedCategories => _categories.Values.Any(category => category.Enabled) || _clipTypeOverrides.Count != 0;
+
+    private void ApplyCategoryCommand(CCSPlayerController? caller, CommandInfo command, string name, long startedAt)
+    {
+        var category = _categories.GetValueOrDefault(name);
+        var selected = category?.Enabled ?? IsStaticClipTypeEnabled(name);
+        var action = command.ArgCount >= 3 ? command.GetArg(2).ToLowerInvariant() : "toggle";
+        if (command.ArgCount > 3 || !TryApplyAction(action, _enabled && selected, out var enabled))
         {
+            Reply(caller, command, $"用法：!st {name} [on/off]", ChatTone.Warning);
             return;
         }
 
-        if (command.ArgCount < 3)
-        {
-            Reply(caller, command, $"用法：css_showtriggers_type <{string.Join('|', _categories.Keys)}> <on|off|toggle>", ChatTone.Warning);
-            return;
-        }
-
-        var categoryName = command.GetArg(1).ToLowerInvariant();
-        if (categoryName == "break") categoryName = "breakable";
-        var action = command.GetArg(2).ToLowerInvariant();
-        if (!_categories.TryGetValue(categoryName, out var category))
-        {
-            Reply(caller, command, $"未知类别。可用类别：{string.Join('、', _categories.Keys)}。", ChatTone.Warning);
-            return;
-        }
-
-        if (!TryApplyAction(action, _enabled && category.Enabled, out var enabled))
-        {
-            Reply(caller, command, "类别开关只能使用 on、off 或 toggle。", ChatTone.Warning);
-            return;
-        }
-
+        var isClipCommand = category is null || name == "clip";
+        var changed = selected != enabled || (!_enabled && enabled) || (name == "clip" && _clipTypeOverrides.Count != 0);
         if (!_enabled && enabled)
         {
-            SetCategories(new HashSet<string> { categoryName });
+            SetCategories(new HashSet<string>());
             _enabled = true;
         }
-        else if (category.Enabled == enabled)
+
+        if (changed)
         {
-            Reply(caller, command, $"{categoryName} 类别已经是{(enabled ? "开启" : "关闭")}状态。");
-            if (enabled && categoryName == "clip") EnsureStaticClipDisplay(caller, command);
+            if (category is null)
+            {
+                if (enabled == _categories["clip"].Enabled) _clipTypeOverrides.Remove(name);
+                else _clipTypeOverrides.Add(name);
+            }
+            else
+            {
+                category.Enabled = enabled;
+                if (name == "clip") _clipTypeOverrides.Clear();
+            }
+        }
+
+        var state = enabled ? "开启" : "关闭";
+        var message = $"{CategoryChatColor(isClipCommand ? "clip" : name)}{name}{ChatColors.Lime} {(changed ? "已" : "已经")}{state}。";
+        UpdateDisplay(caller, command, message, startedAt, changed, notifyDrawing: enabled, reportClipLoad: isClipCommand);
+    }
+
+    private void UpdateDisplay(CCSPlayerController? caller, CommandInfo command, string message, long startedAt,
+        bool rebuild, bool notifyDrawing, bool reportClipLoad)
+    {
+        if (!_enabled) _drawingSubscribers.Clear();
+        else if (rebuild && caller is not null) _drawingSubscribers.Remove(caller.SteamID);
+        if (notifyDrawing && reportClipLoad && IsStaticClipRequested && _staticClips is null && _clipLoad is null)
+            StartClipExtraction(force: false);
+
+        if (rebuild) RebuildVisuals();
+        Reply(caller, command, message, rebuild ? ChatTone.Success : ChatTone.Info);
+        if (notifyDrawing && reportClipLoad && IsStaticClipRequested && _clipLoad is not null)
+            ReplyClipLoad(caller, command);
+        if (notifyDrawing) WatchDrawing(caller, startedAt);
+    }
+
+    private void OnDrawRadiusCommand(CCSPlayerController? caller, CommandInfo command, long startedAt)
+    {
+        if (command.ArgCount == 2)
+        {
+            Reply(caller, command, $"当前绘制范围：{DrawRangeLabel}。默认半径 {DefaultDrawRadius:0}，0 为全图。");
             return;
         }
 
-        category.Enabled = enabled;
-        var volumeCount = RebuildVisuals();
-        Reply(caller, command, $"{CategoryChatColor(categoryName)}{categoryName}{ChatColors.Lime} 类别已{(enabled ? "开启" : "关闭")}。{GetDrawingSummary(volumeCount)}", ChatTone.Success);
-        if (enabled && categoryName == "clip") EnsureStaticClipDisplay(caller, command);
+        if (command.ArgCount != 3
+            || !float.TryParse(command.GetArg(2), NumberStyles.Float, CultureInfo.InvariantCulture, out var radius)
+            || radius < 0 || !float.IsFinite(radius * radius))
+        {
+            Reply(caller, command, $"用法：!st r <半径>，默认 {DefaultDrawRadius:0}，0 为全图。", ChatTone.Warning);
+            return;
+        }
+
+        var changed = radius != _drawRadius;
+        _drawRadius = radius;
+        Reply(caller, command, $"绘制范围已设为{DrawRangeLabel}。", ChatTone.Success);
+        if (!changed || !_enabled) return;
+
+        if (caller is not null) _drawingSubscribers.Remove(caller.SteamID);
+        UpdateMovingVolumes(radiusChanged: true);
+        StartPendingWork();
+        WatchDrawing(caller, startedAt);
     }
 
     private void OnTestBeamCommand(CCSPlayerController? caller, CommandInfo command)
@@ -422,7 +492,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
                 var size = box.Maxs - box.Mins;
                 boundsText = $"外框 {size.X:0.#}×{size.Y:0.#}×{size.Z:0.#}，{EdgesPerVolume} 条边";
             }
-            var categoryText = volume.Category.Enabled ? "" : "，类别关闭";
+            var categoryText = IsVolumeCategoryEnabled(volume.Entity, volume.Category) ? "" : "，类别关闭";
             var state = IsDisabled(volume.Entity) ? (_hideDisabled ? "，已禁用（隐藏）" : "，已禁用（灰色）") : "";
 
             Reply(caller, command,
@@ -505,70 +575,67 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
 
     private string GetCategoryStatus()
     {
-        var counts = _trackedVolumes.Where(volume => volume.Bounds.HasValue)
+        var counts = _trackedVolumes.Values.Where(volume => volume.Bounds.HasValue)
             .GroupBy(volume => volume.Category.Name)
             .ToDictionary(group => group.Key, group => group.Count());
         return string.Join(", ", _categories.Values.Select(category =>
-            $"{(category.Enabled ? CategoryChatColor(category.Name) : ChatColors.Grey)}{category.Name}"
-            + $"={(category.Enabled ? "on" : "off")}({counts.GetValueOrDefault(category.Name)})"));
+        {
+            var filtered = category.Name == "clip" && _clipTypeOverrides.Count != 0;
+            var state = filtered ? "筛选" : category.Enabled ? "on" : "off";
+            var color = filtered || category.Enabled ? CategoryChatColor(category.Name) : ChatColors.Grey;
+            return $"{color}{category.Name}={state}({counts.GetValueOrDefault(category.Name)})";
+        }));
     }
 
     private string GetStatus()
     {
-        var beamCount = _trackedVolumes.Sum(volume => volume.Beams.Count(beam => beam is { IsValid: true }))
+        var beamCount = _trackedVolumes.Values.Sum(volume => volume.Beams.Count(beam => beam is { IsValid: true }))
             + _staticClipBeams.Count;
-        var count = _trackedVolumes.Count(volume => volume.Bounds.HasValue);
-        var disabled = _trackedVolumes.Count(volume => volume.Disabled);
-        return $"v{ModuleVersion} 总开关={(_enabled ? "on" : "off")}，省帧={(_lite ? "on" : "off")}，"
+        var count = _trackedVolumes.Values.Count(volume => volume.Bounds.HasValue);
+        var disabled = _trackedVolumes.Values.Count(volume => volume.Disabled);
+        return $"v{ModuleVersion} 总开关={(_enabled ? "on" : "off")}，省帧={(_lite ? "on" : "off")}，{DrawRangeLabel}，"
             + $"禁用 {disabled} 个（{(_hideDisabled ? "隐藏" : "灰色")}），亮度 {_brightness:0.##}，"
             + $"beam {beamCount} 条，待移除 {_pendingRemovals.Count}，创建失败 {_failedBeams}。"
             + GetDrawingSummary(count);
     }
 
     private string GetDrawingSummary(int volumeCount) =>
-        $"有效外框 {volumeCount} 个，待画 {_pendingVolumes.Count} 个，范围无效 {_trackedVolumes.Count - volumeCount} 个。";
+        $"有效外框 {volumeCount} 个，选中 {_trackedVolumes.Values.Count(volume => volume.InDrawRange)} 个，"
+        + $"待画 {_pendingVolumes.Count} 个，范围无效 {_trackedVolumes.Count - volumeCount} 个。";
 
-    private int RebuildVisuals(bool repairStaticClips = false)
+    private void RebuildVisuals(bool repairStaticClips = false)
     {
         _failedBeams = 0;
+        RefreshViewerPositions();
 
         // Keep completed outlines when only one category changes.
-        var retained = new HashSet<uint>();
-        for (var i = _trackedVolumes.Count - 1; i >= 0; i--)
+        foreach (var (handle, volume) in _trackedVolumes)
         {
-            var volume = _trackedVolumes[i];
-            if (_enabled && volume.Category.Enabled && volume.Entity.IsValid
+            if (_enabled && volume.Entity.IsValid && IsVolumeCategoryEnabled(volume.Entity, volume.Category)
                 && volume.Beams.Length == EdgesPerVolume && volume.Beams.All(beam => beam is { IsValid: true }))
             {
-                RefreshVisibility(volume);
-                retained.Add(volume.Entity.Index);
+                if (UpdateVolumeRange(volume)) RefreshVisibility(volume);
                 continue;
             }
 
             ReleaseBeams(volume);
-            _trackedVolumes.RemoveAt(i);
+            _trackedVolumes.Remove(handle);
         }
 
         if (_enabled)
         {
-            var viewers = Utilities.GetPlayers()
-                .Where(player => !player.IsBot && !player.IsHLTV)
-                .Select(player => player.PlayerPawn.Value?.AbsOrigin)
-                .OfType<Vector>()
-                .Select(ToVector3)
-                .ToArray();
-
             var drawOrder = new List<(TrackedVolume Volume, float Distance)>();
             foreach (var (entity, category) in EnumerateTriggerEntities())
             {
-                if (!category.Enabled || retained.Contains(entity.Index)) continue;
+                if (!IsVolumeCategoryEnabled(entity, category) || _trackedVolumes.ContainsKey(entity.Handle)) continue;
 
                 var volume = new TrackedVolume(entity, category);
-                _trackedVolumes.Add(volume);
-                if (volume.Bounds is not { } box || (_hideDisabled && volume.Disabled)) continue;
+                _trackedVolumes.Add(entity.Handle, volume);
+                if (volume.Bounds is not { } box) continue;
 
-                var distance = viewers.Length == 0 ? 0 : viewers.Min(box.DistanceSquared);
-                drawOrder.Add((volume, distance));
+                var distance = NearestViewerDistanceSquared(box);
+                volume.InDrawRange = DrawWholeMap || distance <= DrawRadiusSquared;
+                if (volume.InDrawRange && !(_hideDisabled && volume.Disabled)) drawOrder.Add((volume, distance));
             }
 
             foreach (var (volume, _) in drawOrder.OrderBy(entry => entry.Distance))
@@ -578,29 +645,39 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
         }
 
         EnsureMovementTimer();
-        RefreshStaticClipVisibility(repairStaticClips);
+        RefreshStaticClipVisibility(refreshTypes: true, repair: repairStaticClips);
         StartPendingWork();
-        return _trackedVolumes.Count(volume => volume.Bounds.HasValue);
     }
 
     private void OnEntitySpawned(CEntityInstance instance)
     {
-        if (!_enabled || !instance.IsValid) return;
+        if (!_enabled || !instance.IsValid || _trackedVolumes.ContainsKey(instance.Handle)) return;
         var name = instance.DesignerName;
         if (string.IsNullOrEmpty(name) || name == "env_beam") return;
         name = name.ToLowerInvariant();
         var category = FindCategory(name);
-        if (category is not { Enabled: true } ||
-            _trackedVolumes.Any(volume => volume.Entity.IsValid && volume.Entity.Index == instance.Index)) return;
+        if (category is null) return;
 
-        var volume = new TrackedVolume(AsVolumeEntity(instance, name), category);
-        _trackedVolumes.Add(volume);
-        if (volume.Bounds.HasValue && !(_hideDisabled && volume.Disabled))
+        var entity = AsVolumeEntity(instance, name);
+        if (!IsVolumeCategoryEnabled(entity, category)) return;
+        var volume = new TrackedVolume(entity, category);
+        _trackedVolumes.Add(entity.Handle, volume);
+        if (UpdateVolumeRange(volume) && !(_hideDisabled && volume.Disabled))
         {
             QueueDrawing(volume, priority: true);
             EnsureWorkTimer();
         }
         EnsureMovementTimer();
+    }
+
+    private void OnEntityDeleted(CEntityInstance instance)
+    {
+        if (!_trackedVolumes.Remove(instance.Handle, out var volume)) return;
+
+        // The engine is still deleting the entity. Remove associated beams on the work timer.
+        ReleaseBeams(volume, prioritizeRemoval: true);
+        EnsureMovementTimer();
+        EnsureWorkTimer();
     }
 
     private IEnumerable<(CBaseEntity Entity, TriggerCategory Category)> EnumerateTriggerEntities()
@@ -638,13 +715,19 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
     private static bool IsDisabled(CBaseEntity entity) => entity switch
     {
         CBaseTrigger trigger => trigger.Disabled,
-        CBaseButton button => button.Disabled || button.Locked,
+        CBaseButton button => button.Disabled || button.Locked || IsSpentButton(button),
         CFuncVPhysicsClip clip => clip.Disabled,
         CFuncInteractionLayerClip clip => clip.Disabled,
         CFuncBrush brush => brush.Disabled != 0,
         CBreakable breakable => breakable.LifeState != (byte)LifeState_t.LIFE_ALIVE,
         _ => false
     };
+
+    private static bool IsSpentButton(CBaseButton button) =>
+        (button.Wait == -1f || button.StayPushed)
+        && (button.Spawnflags & ButtonToggleSpawnFlag) == 0
+        && button.DesignerName != "momentary_rot_button"
+        && button.Toggle_state is TOGGLE_STATE.TS_GOING_UP or TOGGLE_STATE.TS_AT_TOP;
 
     private TriggerCategory? FindCategory(string designerName)
     {
@@ -660,7 +743,9 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
             return _categories["other"];
         }
 
-        if (designerName.StartsWith("func_clip", StringComparison.Ordinal)) return _categories["clip"];
+        if (designerName.StartsWith("func_clip", StringComparison.Ordinal) ||
+            (designerName.StartsWith("func_", StringComparison.Ordinal) && IsClipTypeName(designerName[5..])))
+            return _categories["clip"];
         return designerName switch
         {
             "func_button" or "func_rot_button" or "func_physical_button" or "momentary_rot_button"
@@ -669,6 +754,15 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
             "func_brush" or "func_rotating" => _categories["invisible"],
             _ => null
         };
+    }
+
+    private bool IsVolumeCategoryEnabled(CBaseEntity entity, TriggerCategory category)
+    {
+        if (category.Name != "clip" || _clipTypeOverrides.Count == 0) return category.Enabled;
+        var name = NormalizeCategoryName(entity.DesignerName.ToLowerInvariant());
+        if (name.StartsWith("func_", StringComparison.Ordinal)) name = name[5..];
+        if (name.StartsWith("clip_", StringComparison.Ordinal)) name = name[5..];
+        return IsStaticClipTypeEnabled(name);
     }
 
     private static CollisionBox? ReadBounds(CBaseEntity entity)
@@ -706,6 +800,49 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
 
     private static Vector3 ToVector3(Vector vector) => new(vector.X, vector.Y, vector.Z);
 
+    private bool RefreshViewerPositions()
+    {
+        _viewerPositionBuffer.Clear();
+        if (!_enabled)
+        {
+            var hadViewers = _viewerPositions.Count != 0;
+            _viewerPositions.Clear();
+            return hadViewers;
+        }
+
+        foreach (var player in Utilities.GetPlayers())
+        {
+            if (!player.IsValid || player.IsHLTV || player.PlayerPawn.Value is not { IsValid: true } pawn
+                || pawn.AbsOrigin is not { Handle: not 0 } origin) continue;
+
+            var position = ToVector3(origin);
+            if (float.IsFinite(position.X) && float.IsFinite(position.Y) && float.IsFinite(position.Z))
+                _viewerPositionBuffer.Add(position);
+        }
+
+        if (_viewerPositions.SequenceEqual(_viewerPositionBuffer)) return false;
+        (_viewerPositions, _viewerPositionBuffer) = (_viewerPositionBuffer, _viewerPositions);
+        return true;
+    }
+
+    private float NearestViewerDistanceSquared(CollisionBox box)
+    {
+        var closest = float.PositiveInfinity;
+        foreach (var position in _viewerPositions)
+        {
+            closest = MathF.Min(closest, box.DistanceSquared(position));
+            if (closest == 0) break;
+        }
+        return closest;
+    }
+
+    private bool UpdateVolumeRange(TrackedVolume volume)
+    {
+        volume.InDrawRange = volume.Bounds is { } box && (DrawWholeMap || NearestViewerDistanceSquared(box) <= DrawRadiusSquared);
+        if (!volume.InDrawRange && (volume.Pending is not null || volume.Beams.Length != 0)) ReleaseBeams(volume);
+        return volume.InDrawRange;
+    }
+
     private void QueueDrawing(TrackedVolume volume, bool priority = false)
     {
         if (volume.Pending is not null)
@@ -716,7 +853,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
         volume.Pending = priority ? _pendingVolumes.AddFirst(volume) : _pendingVolumes.AddLast(volume);
     }
 
-    private void ReleaseBeams(TrackedVolume volume)
+    private void ReleaseBeams(TrackedVolume volume, bool prioritizeRemoval = false)
     {
         if (volume.Pending is not null)
         {
@@ -725,7 +862,9 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
         }
         foreach (var beam in volume.Beams)
         {
-            if (beam is not null) _pendingRemovals.Enqueue(beam);
+            if (beam is null) continue;
+            if (prioritizeRemoval) _pendingRemovals.AddFirst(beam);
+            else _pendingRemovals.AddLast(beam);
         }
         volume.Beams = [];
     }
@@ -733,7 +872,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
     private void StartPendingWork()
     {
         if (_pendingVolumes.Count > 0 || _pendingRemovals.Count > 0 || _pendingStaticClips.Count > 0) ProcessPendingWork();
-        else StopWorkTimer();
+        else EnsureWorkTimer();
     }
 
     private void EnsureWorkTimer()
@@ -741,6 +880,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
         if (_pendingRemovals.Count == 0 && _pendingVolumes.Count == 0 && _pendingStaticClips.Count == 0)
         {
             StopWorkTimer();
+            TryNotifyDrawingComplete();
             return;
         }
 
@@ -749,9 +889,10 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
 
     private void ProcessPendingWork()
     {
-        var hasRemovals = _pendingRemovals.Count > 0;
-        for (var removed = 0; removed < MaxRemovalsPerUpdate && _pendingRemovals.TryDequeue(out var beam); removed++)
+        for (var removed = 0; removed < MaxRemovalsPerUpdate && _pendingRemovals.First is { } firstRemoval; removed++)
         {
+            var beam = firstRemoval.Value;
+            _pendingRemovals.RemoveFirst();
             if (beam.IsValid) beam.Remove();
         }
 
@@ -763,7 +904,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
             var volume = first.Value;
             _pendingVolumes.RemoveFirst();
             volume.Pending = null;
-            if (!volume.Entity.IsValid || volume.Bounds is not { } box) continue;
+            if (!volume.InDrawRange || !volume.Entity.IsValid || volume.Bounds is not { } box) continue;
             volume.Disabled = IsDisabled(volume.Entity);
             if (volume.Disabled && _hideDisabled) continue;
 
@@ -775,7 +916,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
             }
         }
 
-        if (!hasRemovals || _staticClipCapacityChecked) DrawPendingStaticClips(budget);
+        DrawPendingStaticClips(budget);
         EnsureWorkTimer();
     }
 
@@ -802,7 +943,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
     private void UpdateBrightness()
     {
         var hdrNetworked = Schema.IsSchemaFieldNetworked("CBeam", "m_flHDRColorScale");
-        foreach (var volume in _trackedVolumes)
+        foreach (var volume in _trackedVolumes.Values)
         {
             foreach (var beam in volume.Beams)
             {
@@ -839,13 +980,13 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
 
     private void EnsureMovementTimer()
     {
-        if (_trackedVolumes.Count == 0)
+        if (_trackedVolumes.Count == 0 && !(IsStaticClipRequested && _staticClips is not null))
         {
             StopMovementTimer();
             return;
         }
 
-        _movementTimer ??= AddTimer(0.1f, UpdateMovingVolumes, TimerFlags.REPEAT | TimerFlags.STOP_ON_MAPCHANGE);
+        _movementTimer ??= AddTimer(0.1f, () => UpdateMovingVolumes(), TimerFlags.REPEAT | TimerFlags.STOP_ON_MAPCHANGE);
     }
 
     private void UpdateDisabledStates()
@@ -854,7 +995,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
 
         // Only poll flags on tracked entities. Movement and resizing use the slower timer.
         var changed = false;
-        foreach (var volume in _trackedVolumes)
+        foreach (var volume in _trackedVolumes.Values)
         {
             if (!volume.Entity.IsValid || IsDisabled(volume.Entity) == volume.Disabled) continue;
             RefreshVisibility(volume);
@@ -877,7 +1018,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
         if (volume.Beams.Length == 0)
         {
             volume.Bounds = ReadBounds(volume.Entity);
-            if (volume.Bounds.HasValue) QueueDrawing(volume, priority: true);
+            if (UpdateVolumeRange(volume)) QueueDrawing(volume, priority: true);
             return;
         }
 
@@ -890,34 +1031,31 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
         }
     }
 
-    private void UpdateMovingVolumes()
+    private void UpdateMovingVolumes(bool radiusChanged = false, bool staticClipsLoaded = false)
     {
+        var viewersMoved = RefreshViewerPositions();
         Span<CollisionEdge> edges = stackalloc CollisionEdge[EdgesPerVolume];
-        for (var index = _trackedVolumes.Count - 1; index >= 0; index--)
+        foreach (var (handle, volume) in _trackedVolumes)
         {
-            var volume = _trackedVolumes[index];
             if (!volume.Entity.IsValid)
             {
                 ReleaseBeams(volume);
-                _trackedVolumes.RemoveAt(index);
+                _trackedVolumes.Remove(handle);
                 continue;
             }
 
-            if (volume.Disabled && _hideDisabled) continue;
-            var bounds = ReadBounds(volume.Entity);
-            if (bounds == volume.Bounds) continue;
-            volume.Bounds = bounds;
-            if (bounds is not { } box)
-            {
-                ReleaseBeams(volume);
-                continue;
-            }
+            var previousBounds = volume.Bounds;
+            volume.Bounds = ReadBounds(volume.Entity);
+            if (viewersMoved || radiusChanged || volume.Bounds != previousBounds) UpdateVolumeRange(volume);
+            if (!volume.InDrawRange || (volume.Disabled && _hideDisabled) || volume.Bounds is not { } box) continue;
 
             if (volume.Beams.Length == 0)
             {
                 QueueDrawing(volume);
                 continue;
             }
+
+            if (box == previousBounds) continue;
 
             box.WriteEdges(edges);
             for (var i = 0; i < edges.Length; i++)
@@ -928,6 +1066,8 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
             }
         }
 
+        if (staticClipsLoaded) RefreshStaticClipVisibility(refreshTypes: true);
+        else UpdateStaticClipRange(radiusChanged);
         EnsureMovementTimer();
         EnsureWorkTimer();
     }
@@ -960,6 +1100,7 @@ public sealed partial class CS2ShowTriggersPlugin : BasePlugin
         public TriggerCategory Category { get; } = category;
         public CollisionBox? Bounds { get; set; } = ReadBounds(entity);
         public bool Disabled { get; set; } = IsDisabled(entity);
+        public bool InDrawRange { get; set; }
         public Color Color => Disabled ? DisabledColor : Category.Color;
         public CEnvBeam?[] Beams { get; set; } = [];
         public LinkedListNode<TrackedVolume>? Pending { get; set; }
